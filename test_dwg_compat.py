@@ -124,6 +124,36 @@ class Tests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 dc.weight_checks(bad)
 
+    def test_verified_frame_endpoints(self):
+        log = ITEMS.replace("DIMENSION", "LEADER") + "DCFIX 2AA 2BB 2CC 2DD 68 31 100 60 97.58 60\n"
+        repairs = dc.conversion_report(log)["frame_repairs"]
+        self.assertIn('"2AA" "2BB" "2CC" "2DD"', dc.frame_checks([], repairs)[0])
+        joined = "DCJOIN 2AA 68 31 100 60 97.58 60\n"
+        dc.verify_frames(joined, repairs)
+        for bad in ("", joined * 2, joined.replace("68", "69"), joined.replace("100", "101"),
+                    joined.replace("97.58", "95"), joined.replace("2AA", "2AB")):
+            with self.assertRaises(RuntimeError):
+                dc.verify_frames(bad, repairs)
+
+    def test_inconsistent_repair_status(self):
+        ok = ITEMS.replace("DIMENSION", "LEADER")
+        fix = "DCFIX AB CD EF 11 68 31 100 60 97.58 60\n"
+        for bad in (fix * 2, fix + "DCFRAME shared AB\n", "DCREPAIRFAILED\n",
+                    "DCFIX AB CD\n", "DCFRAME unlinked AB\n" * 2):
+            with self.assertRaises(RuntimeError):
+                dc.conversion_report(ok + bad)
+
+    def test_frame_summary(self):
+        result = dc.conversion_report(
+            "DCITEM done LEADER\nDCITEM frame LEADER\nDCTOTAL 2 1\nDCDEPS 0 0 0 0\n"
+            "DCFIX AB CD EF 11 68 31 100 60 97.58 60\nDCFRAME unlinked 123\n")
+        result.update(counts=dc.counts(AFTER), units=4, sw_dirty=False, file="sample.dwg",
+                      format="2013", lineweights={"mode": "preserve"})
+        result["warnings"] = list(dc.warnings_for(result))
+        message = dc.summary(result)
+        for text in ("重开核验 1 处", "待核对 1 处", "缺少有效的关联框", "AB", "123"):
+            self.assertIn(text, message)
+
     def test_modified_source(self):
         def core(engine, dwg, name, lines):
             if name == "convert":

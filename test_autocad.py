@@ -66,27 +66,64 @@ class AutoCADTests(unittest.TestCase):
         self.assertEqual(result["nested_annotations"], 1)
         self.assertEqual(result["converted"], 0)
 
+    @staticmethod
+    def pair(x, offset=9, y=60, linked=True, rotate=False):
+        ref = "(cons 340 frame)" if linked else ""
+        axis = "0.0 1.0" if rotate else "1.0 0.0"
+        return [
+            '(setq ds (getvar "DIMSTYLE"))',
+            """(entmake (list '(0 . "TOLERANCE") '(100 . "AcDbEntity") '(100 . "AcDbFcf") """
+            f"""(cons 3 ds) '(10 {x}.0 60.0 0.0) """ +
+            r"""'(1 . "{\\Fgdt;b}%%v0.1%%vA") '(210 0.0 0.0 1.0) """ + f"""'(11 {axis} 0.0)))""",
+            "(setq frame (entlast))",
+            """(entmake (list '(0 . "LEADER") '(100 . "AcDbEntity") '(100 . "AcDbLeader") """
+            """(cons 3 ds) '(71 . 1) '(72 . 0) '(73 . 1) '(74 . 1) '(75 . 0) '(76 . 2) """
+            f"""'(10 {x-32}.0 31.0 0.0) '(10 {x-offset}.0 {y}.0 0.0) {ref} """
+            """'(210 0.0 0.0 1.0) '(211 1.0 0.0 0.0) '(212 0.0 0.0 0.0) '(213 0.0 0.0 0.0)))""",
+        ]
+
     def test_tolerance_links(self):
-        commands = ['(setq ds (getvar "DIMSTYLE"))']
-        for x, offset, linked in ((60, 0, True), (140, 9, True), (220, 9, False)):
-            ref = "(cons 340 frame)" if linked else ""
-            commands.extend([
-                """(entmake (list '(0 . "TOLERANCE") '(100 . "AcDbEntity") '(100 . "AcDbFcf") """
-                f"""(cons 3 ds) '(10 {x}.0 60.0 0.0) """ +
-                r"""'(1 . "{\\Fgdt;b}%%v0.1%%vA") '(210 0.0 0.0 1.0) '(11 1.0 0.0 0.0)))""",
-                "(setq frame (entlast))",
-                """(entmake (list '(0 . "LEADER") '(100 . "AcDbEntity") '(100 . "AcDbLeader") """
-                """(cons 3 ds) '(71 . 1) '(72 . 0) '(73 . 1) '(74 . 1) '(75 . 0) '(76 . 2) """
-                f"""'(10 {x-32}.0 31.0 0.0) '(10 {x-offset}.0 60.0 0.0) {ref} """
-                """'(210 0.0 0.0 1.0) '(211 1.0 0.0 0.0) '(212 0.0 0.0 0.0) '(213 0.0 0.0 0.0)))""",
-            ])
+        commands = self.pair(60, 0) + self.pair(140) + self.pair(220, linked=False)
         src = self.drawing(commands)
+        original = dc.digest(src)
         result = dc.convert(self.engine, dc.lisp(), src)
+        self.assertEqual(dc.digest(src), original)
         self.assertEqual(result["counts"]["TOLERANCE"], 3)
-        self.assertEqual(result["by_type"], {"LEADER": 3})
-        self.assertEqual(len(result["frame_checks"]["offset"]), 1)
+        self.assertEqual(result["by_type"], {"LEADER": 2})
+        self.assertEqual(result["counts"]["LEADER"], 1)
+        self.assertEqual(len(result["frame_repairs"]), 1, result)
+        self.assertEqual(len(result["frame_checks"]["offset"]), 0)
         self.assertEqual(len(result["frame_checks"]["unlinked"]), 1)
         self.assertTrue(any("未自动接线" in msg for msg in dc.warnings_for(result)))
+        self.assertEqual(list(map(float, next(iter(result["frame_repairs"].values()))["points"].split()))[:4],
+                         [108, 31, 140, 60])
+
+    def test_tolerance_oblique_across_versions(self):
+        src = self.drawing(self.pair(100, y=56))
+        for version in dc.FORMATS:
+            with self.subTest(version=version):
+                result = dc.convert(self.engine, dc.lisp(), src, version=version, lineweights="preserve")
+                self.assertEqual(len(result["frame_repairs"]), 1, result)
+                points = next(iter(result["frame_repairs"].values()))["points"]
+                ax, ay, bx, by, x, y = map(float, points.split())
+                self.assertEqual((ax, ay, bx, by, y), (68, 31, 100, 60, 60))
+                self.assertTrue(ax < x < bx)
+                self.assertAlmostEqual((x-ax)/(y-ay), (93.5-68)/(56-31))
+
+    def test_unsafe_tolerance_links(self):
+        commands = self.pair(60, rotate=True) + self.pair(140, -10) + self.pair(220, 28)
+        commands += self.pair(300)
+        commands += [self.pair(300)[-1].replace("268.0 31.0", "268.0 89.0")]
+        commands += ['(command-s "_.-LAYER" "_make" "guard" "")', *self.pair(380),
+                     '(command-s "_.-LAYER" "_set" "0" "_lock" "guard" "")']
+        src = self.drawing(commands)
+        result = dc.convert(self.engine, dc.lisp(), src)
+        self.assertFalse(result["frame_repairs"])
+        self.assertEqual(result["counts"]["LEADER"], 6)
+        self.assertEqual(result["counts"]["TOLERANCE"], 5)
+        self.assertEqual(len(result["frame_checks"]["offset"]), 3, result)
+        self.assertEqual(len(result["frame_checks"]["protected"]), 1)
+        self.assertEqual(len(result["frame_checks"]["shared"]), 2)
 
     def test_no_annotations(self):
         src = self.drawing(["""(command-s "_.CIRCLE" "_non" '(0 0) 10)"""])

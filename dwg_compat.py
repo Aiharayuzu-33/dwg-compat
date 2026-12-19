@@ -13,11 +13,11 @@ import sys
 import tempfile
 
 NAME = "DWG 通用兼容转换工具"
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 SUFFIX = "_兼容"
 FORMATS = {"2013": "AC1027", "2010": "AC1024", "2007": "AC1021"}
 HERE = Path(__file__).resolve().parent
-LSP_SHA = "cdeb8c4f9f6a68d7e393540cfeb86e32555e7a8d8cf3cbc342a7c6878d888501"
+LSP_SHA = "96369620cfddbac06d1fdbfad67a1fa9c29d287178bb8c2a292ef8867aeef42a"
 ENGINE = "accoreconsole.exe"
 
 
@@ -120,15 +120,44 @@ def conversion_report(log):
     if total != len(items) or any(reason in {"space", "missing", "empty"} for reason, _ in items):
         raise RuntimeError("空间切换或标注分解检查未通过，未生成副本。")
     done = Counter(kind for reason, kind in items if reason == "done")
-    frames = {"offset": [], "unlinked": []}
-    for kind, handle in re.findall(r"^DCFRAME (offset|unlinked) ([A-Fa-f0-9]+)$", log, re.M):
+    frames = {k: [] for k in ("offset", "unlinked", "protected", "shared", "geometry")}
+    for kind, handle in re.findall(r"^DCFRAME (\w+) ([A-Fa-f0-9]+)$", log, re.M):
+        if kind not in frames:
+            raise RuntimeError("未知的公差引线检查记录，未生成副本。")
         frames[kind].append(handle)
+    pending = [handle for handles in frames.values() for handle in handles]
+    if len(set(pending)) != log.count("\nDCFRAME "):
+        raise RuntimeError("公差引线检查记录不完整，未生成副本。")
+    repairs = {}
+    for row in re.findall(r"^DCFIX (.+)$", log, re.M):
+        fields = row.split()
+        if len(fields) != 10 or not all(re.fullmatch("[A-Fa-f0-9]+", s) for s in fields[:4]):
+            raise RuntimeError("公差接线记录格式异常，未生成副本。")
+        key, line, box, arrow = fields[:4]
+        repairs[key] = dict(line=line, frame=box, arrow=arrow, points=" ".join(fields[4:]))
+    if ("\nDCREPAIRFAILED\n" in log or len(repairs) != log.count("\nDCFIX ")
+            or len(repairs) > done["LEADER"] or len({r["frame"] for r in repairs.values()}) != len(repairs)
+            or any(key in repairs for key in pending)):
+        raise RuntimeError("公差接线检查失败，未生成副本。")
     skipped = Counter(reason for reason, _ in items if reason != "done")
     refs, shx, missing, nested = map(int, record(log, r"DCDEPS (\d+) (\d+) (\d+) (\d+)"))
     return dict(converted=sum(done.values()), skipped=sum(skipped.values()), spaces=spaces,
                 by_type=dict(done), skip_reasons=dict(skipped), xrefs=refs,
                 shx_references=shx, missing_shx=missing, nested_annotations=nested,
-                frame_checks=frames)
+                frame_checks=frames, frame_repairs=repairs)
+
+
+def frame_checks(code, repairs):
+    if not repairs:
+        return []
+    return code + [f"""(dc:recheck "{key}" "{r['line']}" "{r['frame']}" "{r['arrow']}")"""
+                   for key, r in repairs.items()]
+
+
+def verify_frames(log, repairs):
+    rows = re.findall(r"^DCJOIN ([A-Fa-f0-9]+) (.+)$", log, re.M)
+    if len(rows) != len(repairs) or dict(rows) != {k: v["points"] for k, v in repairs.items()}:
+        raise RuntimeError("重开后无法确认公差接点、折点或箭头位置，未生成副本。")
 
 
 def export_active(dest, project):
@@ -296,7 +325,9 @@ def convert(engine, code, source=None, project=None, version="2013", lineweights
             if f.read(6) != expected.encode("ascii"):
                 raise RuntimeError("输出 DWG 版本校验未通过。")
         checks, weights = weight_checks(log)
-        verify = core(engine, out, "verify", REPORT + checks)
+        repairs = report["frame_repairs"]
+        verify = core(engine, out, "verify", REPORT + checks + frame_checks(code, repairs))
+        verify_frames(verify, repairs)
         verify_weights(verify, weights)
         after = verify_drawing(log, verify, report)
         units = int(record(verify, r"DCUNITS (\d+)"))
@@ -326,17 +357,22 @@ def choose_files(mode="auto"):
 def warnings_for(item):
     stats = item["counts"]
     frames = item["frame_checks"]
-    for kind, message in (("offset", "公差引线末端与框插入点不同"),
-                          ("unlinked", "公差引线未找到关联框")):
+    for kind, message in (("offset", "公差引线接点或走向无法确认"),
+                          ("unlinked", "公差引线缺少有效的关联框"),
+                          ("protected", "公差框或引线受保护"),
+                          ("shared", "多条引线共用一个公差框"),
+                          ("geometry", "分解结果无法安全接线")):
         handles = frames[kind]
         if handles:
             sample = "、".join(handles[:5]) + (" 等" if len(handles) > 5 else "")
-            yield f"原图有 {len(handles)} 处{message}（原引线句柄 {sample}）。请对照原设计核查，未自动接线。"
-    if stats["TOLERANCE"] and not any(frames.values()):
-        yield "图中有形位公差框，请核对引线是否接到正确的框边。"
+            yield f"未自动接线 · {len(handles)} 处{message}。请核对原图引线（句柄 {sample}）。"
+    if stats["TOLERANCE"] > len(item["frame_repairs"]) and not any(frames.values()):
+        yield "图中还有形位公差框，请核对引线是否接到正确的框边。"
     labels = {"layer": "图层受保护或对象不可见", "annotative": "注释性标注",
               "block": "特殊缩放或带属性的块", "refused": "引擎未分解"}
     for reason, count in item["skip_reasons"].items():
+        if reason == "frame":
+            continue
         yield f"{labels.get(reason, reason)}，保留 {count} 项。"
     if not item["converted"] and not item["skipped"]:
         yield "没有找到可分解的顶层标注，已按指定版本另存。"
@@ -364,8 +400,16 @@ def summary(item):
     lw = item["lineweights"]
     style = (f"SW 线宽已核验 · 0.50 mm 共 {lw['thick']} 项，0.18 mm 共 {lw['thin']} 项。"
              if lw["mode"] == "sw" else "保留原线宽，已开启线宽显示。")
-    return "\n".join([item["file"], f"DWG {item['format']} · 转换 {item['converted']} 项，"
-                      f"跳过 {item['skipped']} 项。", style, *item["warnings"]])
+    lines = [item["file"], f"DWG {item['format']} · 转换 {item['converted']} 项，"
+             f"跳过 {item['skipped']} 项。", style]
+    repaired = item["frame_repairs"]
+    pending = sum(len(v) for v in item["frame_checks"].values())
+    if repaired or pending:
+        lines.append(f"公差引线 · 已修复并重开核验 {len(repaired)} 处，待核对 {pending} 处。")
+    if repaired:
+        handles = "、".join(list(repaired)[:5]) + (" 等" if len(repaired) > 5 else "")
+        lines.append(f"已接回的原图引线（句柄 {handles}），交付前请复核箭头所指要素与框边。")
+    return "\n".join([*lines, *item["warnings"]])
 
 
 def run_batch(args, sources, engine, code, result, progress=None):
