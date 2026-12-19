@@ -1,0 +1,121 @@
+"""Opt-in integration tests using a copy of AutoCAD's stock acadiso.dwt."""
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dwg_compat as dc
+
+TEMPLATE = os.environ.get("DWG_COMPAT_TEST_DWT")
+DIM = """(command-s "_.DIMLINEAR" "_non" '(0 0) "_non" '(50 0) "_non" '(30 20))"""
+SPACES = [
+    DIM,
+    """(command-s "_.MLEADER" "_non" '(30 50) "_non" '(70 80) "demo")""",
+    '(command-s "_.-LAYER" "_make" "guard" "")',
+    DIM,
+    '(command-s "_.-LAYER" "_set" "0" "_lock" "guard" "")',
+    '(foreach p (dictsearch (namedobjdict) "ACAD_LAYOUT") '
+    '(if (and (= 3 (car p)) (/= (cdr p) "Model")) (progn (setvar "CTAB" (cdr p)) ' + DIM + ')))',
+]
+PROTECTED = [
+    DIM,
+    """(command-s "_.-BLOCK" "NEST" "_non" '(0 0) (entlast) "")""",
+    """(command-s "_.-INSERT" "NEST" "_non" '(100 60) 1 1 0)""",
+    '(command-s "_.-LAYER" "_make" "hidden" "")',
+    DIM,
+    '(command-s "_.-LAYER" "_set" "0" "_off" "hidden" "")',
+    '(command-s "_.-LAYER" "_make" "ice" "")',
+    DIM,
+    '(command-s "_.-LAYER" "_set" "0" "_freeze" "ice" "")',
+    '(command-s "_.-DIMSTYLE" "_Restore" "Annotative")',
+    DIM,
+]
+
+
+@unittest.skipUnless(TEMPLATE, "Set DWG_COMPAT_TEST_DWT to a trusted stock acadiso.dwt")
+class AutoCADTests(unittest.TestCase):
+    def drawing(self, commands):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        self.engine = dc.find_engine()
+        shutil.copyfile(TEMPLATE, root / "seed.dwg")
+        dc.core(self.engine, root / "seed.dwg", "fixture",
+                commands + ["_.SAVEAS", "2013", "sample.dwg"])
+        return (root / "sample.dwg").rename(root / "回归 测试.dwg")
+
+    def test_formats_and_layouts(self):
+        src = self.drawing(SPACES)
+        before = dc.digest(src)
+        for version, tag in zip(dc.FORMATS, ("", "_02", "_03")):
+            with self.subTest(version=version):
+                result = dc.convert(self.engine, dc.lisp(), src, version=version)
+                self.assertEqual(result["by_type"], {"DIMENSION": 3, "MULTILEADER": 1})
+                self.assertEqual(result["spaces"], 3)
+                self.assertEqual(result["skip_reasons"], {"layer": 1})
+                self.assertEqual(Path(result["file"]).name, f"回归 测试_兼容{tag}.dwg")
+                self.assertEqual(before, dc.digest(src))
+
+    def test_protected(self):
+        src = self.drawing(PROTECTED)
+        result = dc.convert(self.engine, dc.lisp(), src)
+        self.assertEqual(result["skip_reasons"], {"annotative": 1, "layer": 2})
+        self.assertEqual(result["nested_annotations"], 1)
+        self.assertEqual(result["converted"], 0)
+
+    def test_tolerance_links(self):
+        commands = ['(setq ds (getvar "DIMSTYLE"))']
+        for x, offset, linked in ((60, 0, True), (140, 9, True), (220, 9, False)):
+            ref = "(cons 340 frame)" if linked else ""
+            commands.extend([
+                """(entmake (list '(0 . "TOLERANCE") '(100 . "AcDbEntity") '(100 . "AcDbFcf") """
+                f"""(cons 3 ds) '(10 {x}.0 60.0 0.0) """ +
+                r"""'(1 . "{\\Fgdt;b}%%v0.1%%vA") '(210 0.0 0.0 1.0) '(11 1.0 0.0 0.0)))""",
+                "(setq frame (entlast))",
+                """(entmake (list '(0 . "LEADER") '(100 . "AcDbEntity") '(100 . "AcDbLeader") """
+                """(cons 3 ds) '(71 . 1) '(72 . 0) '(73 . 1) '(74 . 1) '(75 . 0) '(76 . 2) """
+                f"""'(10 {x-32}.0 31.0 0.0) '(10 {x-offset}.0 60.0 0.0) {ref} """
+                """'(210 0.0 0.0 1.0) '(211 1.0 0.0 0.0) '(212 0.0 0.0 0.0) '(213 0.0 0.0 0.0)))""",
+            ])
+        src = self.drawing(commands)
+        result = dc.convert(self.engine, dc.lisp(), src)
+        self.assertEqual(result["counts"]["TOLERANCE"], 3)
+        self.assertEqual(result["by_type"], {"LEADER": 3})
+        self.assertEqual(len(result["frame_checks"]["offset"]), 1)
+        self.assertEqual(len(result["frame_checks"]["unlinked"]), 1)
+        self.assertTrue(any("未自动接线" in msg for msg in dc.warnings_for(result)))
+
+    def test_no_annotations(self):
+        src = self.drawing(["""(command-s "_.CIRCLE" "_non" '(0 0) 10)"""])
+        result = dc.convert(self.engine, dc.lisp(), src)
+        self.assertEqual(result["spaces"], 0)
+        self.assertEqual(result["counts"]["CIRCLE"], 1)
+        self.assertEqual(result["converted"], 0)
+        self.assertEqual(result["lineweights"]["mode"], "preserve")
+
+    def test_lineweights(self):
+        edge = """(entmake '((0 . "LINE") (8 . "0") (6 . "Continuous") (62 . 7) (370 . 25) (10 0 0 0) (11 100 0 0)))"""
+        src = self.drawing([
+            '(setvar "LWDISPLAY" 0)',
+            """(command-s "_.CIRCLE" "_non" '(0 0) 10)""",
+            """(command-s "_.-BLOCK" "SW_NOTE_TEST" "_non" '(0 0) (entlast) "")""",
+            """(command-s "_.-INSERT" "SW_NOTE_TEST" "_non" '(100 60) 1 1 0)""",
+            edge, edge.replace("(370 . 25)", "(370 . 35)"),
+            edge.replace("(370 . 25)", "(370 . 18)"),
+            '(command-s "_.-LAYER" "_make" "frame" "")',
+            edge.replace('(8 . "0")', '(8 . "frame")'),
+            '(command-s "_.-LAYER" "_set" "0" "")', DIM,
+        ])
+        for version in dc.FORMATS:
+            result = dc.convert(self.engine, dc.lisp(), src, version=version)
+            self.assertEqual(result["lineweights"]["thick"], 1)
+            self.assertGreater(result["lineweights"]["thin"], 1)
+        keep = dc.convert(self.engine, dc.lisp(), src, lineweights="preserve")
+        self.assertEqual(keep["lineweights"], {"mode": "preserve", "thick": 0, "thin": 0})
+
+
+if __name__ == "__main__":
+    unittest.main()
