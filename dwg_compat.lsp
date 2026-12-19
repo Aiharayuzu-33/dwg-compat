@@ -185,7 +185,7 @@
             name (cdr (assoc 2 data)) typ (cdr (assoc 0 data))
             lw (cdr (assoc 370 data)) lt (cdr (assoc 6 data))
             target (cond
-                     ((ssmemb e edges) 50)
+                     ((ssmemb e edges) 35)
                      ((and (or (not lw) (<= lw 25))
                            (or (not (ssmemb e prior))
                                (member typ '("TOLERANCE" "HATCH"))

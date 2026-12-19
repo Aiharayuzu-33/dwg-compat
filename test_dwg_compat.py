@@ -110,8 +110,8 @@ class Tests(unittest.TestCase):
             self.assertIn(name, warnings)
 
     def test_weight_verification(self):
-        lines, weights = dc.weight_checks("DCSTYLE sw\nDCSET 1A 50\nDCSET FF 18\n")
-        self.assertIn('("1A" . 50)', lines[1])
+        lines, weights = dc.weight_checks("DCSTYLE sw\nDCSET 1A 35\nDCSET FF 18\n")
+        self.assertIn('("1A" . 35)', lines[1])
         self.assertIn('("FF" . 18)', lines[1])
         dc.verify_weights("DCLWOK 2 1", weights)
         for wrong in ("DCLWOK 1 1", "DCLWOK 2 0", "DCLWOK 0 0"):
@@ -119,8 +119,9 @@ class Tests(unittest.TestCase):
                 dc.verify_weights(wrong, weights)
 
     def test_weight_errors(self):
-        for bad in ("DCSTYLE sw\nDCFAILED\n", "DCSTYLE preserve\nDCSET FF 50\n",
-                    "DCSTYLE sw\nDCSET 1A 18\nDCSET 1A 50\n", "DCSTYLE sw\nDCSET * 18\n"):
+        for bad in ("DCSTYLE sw\nDCFAILED\n", "DCSTYLE preserve\nDCSET FF 35\n",
+                    "DCSTYLE sw\nDCSET 1A 18\nDCSET 1A 35\n", "DCSTYLE sw\nDCSET * 18\n",
+                    "DCSTYLE sw\nDCSET 1A 50\n"):
             with self.assertRaises(RuntimeError):
                 dc.weight_checks(bad)
 

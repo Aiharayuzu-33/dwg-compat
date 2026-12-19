@@ -13,11 +13,12 @@ import sys
 import tempfile
 
 NAME = "DWG 通用兼容转换工具"
-VERSION = "0.4.0"
+VERSION = "0.4.1"
+OUTLINE_WEIGHT = 35  # DWG lineweight in hundredths of a millimetre
 SUFFIX = "_兼容"
 FORMATS = {"2013": "AC1027", "2010": "AC1024", "2007": "AC1021"}
 HERE = Path(__file__).resolve().parent
-LSP_SHA = "96369620cfddbac06d1fdbfad67a1fa9c29d287178bb8c2a292ef8867aeef42a"
+LSP_SHA = "d473bc7878e86d7e06bb7a29b0780e85dafb566fcae99b144186a40db1de9294"
 ENGINE = "accoreconsole.exe"
 
 
@@ -272,7 +273,7 @@ def validate_source(source):
 
 def weight_checks(log):
     mode = record(log, r"DCSTYLE (sw|preserve)")
-    rows = re.findall(r"^DCSET ([0-9A-Fa-f]+) (18|50)$", log, re.M)
+    rows = re.findall(rf"^DCSET ([0-9A-Fa-f]+) (18|{OUTLINE_WEIGHT})$", log, re.M)
     if ("\nDCFAILED\n" in log or len(rows) != len(dict(rows))
             or len(rows) != log.count("\nDCSET ") or (rows and mode != "sw")):
         raise RuntimeError("线宽写入检查失败，未生成副本。")
@@ -284,7 +285,7 @@ def weight_checks(log):
                       "(setq dcok (1+ dcok))))")
     checks.append(r'(princ (strcat "\nDCLWOK " (itoa dcok) " " (itoa (getvar "LWDISPLAY")) "\n"))')
     weights = Counter(w for _, w in rows)
-    return checks, dict(mode=mode, thick=weights["50"], thin=weights["18"])
+    return checks, dict(mode=mode, thick=weights[str(OUTLINE_WEIGHT)], thin=weights["18"])
 
 
 def verify_weights(log, weights):
@@ -398,7 +399,7 @@ def warnings_for(item):
 
 def summary(item):
     lw = item["lineweights"]
-    style = (f"SW 线宽已核验 · 0.50 mm 共 {lw['thick']} 项，0.18 mm 共 {lw['thin']} 项。"
+    style = (f"SW 线宽已核验 · {OUTLINE_WEIGHT / 100:.2f} mm 共 {lw['thick']} 项，0.18 mm 共 {lw['thin']} 项。"
              if lw["mode"] == "sw" else "保留原线宽，已开启线宽显示。")
     lines = [item["file"], f"DWG {item['format']} · 转换 {item['converted']} 项，"
              f"跳过 {item['skipped']} 项。", style]

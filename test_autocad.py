@@ -141,6 +141,7 @@ class AutoCADTests(unittest.TestCase):
             """(command-s "_.-BLOCK" "SW_NOTE_TEST" "_non" '(0 0) (entlast) "")""",
             """(command-s "_.-INSERT" "SW_NOTE_TEST" "_non" '(100 60) 1 1 0)""",
             edge, edge.replace("(370 . 25)", "(370 . 35)"),
+            edge.replace("(370 . 25)", "(370 . 50)"),
             edge.replace("(370 . 25)", "(370 . 18)"),
             '(command-s "_.-LAYER" "_make" "frame" "")',
             edge.replace('(8 . "0")', '(8 . "frame")'),
@@ -150,8 +151,18 @@ class AutoCADTests(unittest.TestCase):
             result = dc.convert(self.engine, dc.lisp(), src, version=version)
             self.assertEqual(result["lineweights"]["thick"], 1)
             self.assertGreater(result["lineweights"]["thin"], 1)
+            self.assertIn("0.35 mm", dc.summary(dict(result, warnings=[])))
+            self.assert_edge_widths(result, 2)
         keep = dc.convert(self.engine, dc.lisp(), src, lineweights="preserve")
         self.assertEqual(keep["lineweights"], {"mode": "preserve", "thick": 0, "thin": 0})
+        self.assert_edge_widths(keep, 1)
+
+    def assert_edge_widths(self, result, expected35):
+        # Check the destination independently, including original 0.35 and 0.50 lines.
+        lines = [r"""(foreach w '(35 50) (setq s (ssget "_X" (list '(0 . "LINE") '(8 . "0") (cons 370 w)))) (princ (strcat "\nWIDTH" (itoa w) " " (itoa (if s (sslength s) 0)) "\n")))"""]
+        log = dc.core(self.engine, Path(result["file"]), "inspect", lines)
+        self.assertEqual(int(dc.record(log, r"WIDTH35 (\d+)")), expected35)
+        self.assertEqual(int(dc.record(log, r"WIDTH50 (\d+)")), 1)
 
 
 if __name__ == "__main__":
