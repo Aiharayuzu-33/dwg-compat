@@ -13,11 +13,13 @@ import sys
 import tempfile
 
 NAME = "DWG 通用兼容转换工具"
-VERSION = "0.4.1"
+VERSION = "0.5.1"
 OUTLINE_WEIGHT = 35  # DWG lineweight in hundredths of a millimetre
 SUFFIX = "_兼容"
 FORMATS = {"2013": "AC1027", "2010": "AC1024", "2007": "AC1021"}
 HERE = Path(__file__).resolve().parent
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, str(HERE))
 LSP_SHA = "d473bc7878e86d7e06bb7a29b0780e85dafb566fcae99b144186a40db1de9294"
 ENGINE = "accoreconsole.exe"
 
@@ -62,10 +64,13 @@ def engine_paths():
 def find_engine():
     if os.name != "nt":
         raise RuntimeError("本工具需要 Windows 和已授权的 AutoCAD 后台引擎。")
-    override = os.environ.get("DWG_COMPAT_CORE")
+    override = os.environ.get("DWG_COMPAT_CORE", "").strip().strip('"')
     for path in ([Path(override)] if override else engine_paths()):
         if path.is_absolute() and path.name.lower() == ENGINE and path.is_file():
             return path
+    if override:
+        raise RuntimeError("找不到 DWG_COMPAT_CORE 指定的 accoreconsole.exe。请修正或删除该环境变量，"
+                           "也可以点击窗口右上角的“检查运行环境”重新选择。")
     raise RuntimeError("未找到 AutoCAD 后台引擎。请确认已安装并激活 AutoCAD。\n"
                        "如安装位置特殊，请将用户环境变量 DWG_COMPAT_CORE 设为 accoreconsole.exe 的完整路径，"
                        "再重新打开工具。详见《使用说明》。")
@@ -265,7 +270,7 @@ def publish(out, path):
 def validate_source(source):
     path = Path(source).resolve(strict=True)
     if not path.is_file() or path.suffix.lower() != ".dwg":
-        raise ValueError("请拖入原始 DWG 文件。")
+        raise ValueError("请添加原始 DWG 图纸。要转换 EXB 或 DXF，请先选择“自动处理”。")
     if re.search(r"_(CAXA|compat|兼容)(_\d+)?$", path.stem, re.I):
         raise ValueError("已识别为兼容副本，请选择原始 DWG。")
     return path
@@ -317,7 +322,7 @@ def convert(engine, code, source=None, project=None, version="2013", lineweights
         initial = [s.replace("CXCOUNT", "DCBEFORE").replace("DCTAB", "DCORIGTAB")
                    .replace("DCUNITS", "DCORIGUNITS") for s in REPORT]
         driver = "(dc:convert T)" if lineweights == "auto" else "(dc:convert nil)"
-        log = core(engine, raw, "convert", code + initial + [driver, "(dc:inventory)"] + REPORT +
+        log = core(engine, raw, "convert", code + initial + FONT_SCAN + [driver, "(dc:inventory)"] + REPORT +
                    ["_.SAVEAS", version, "result.dwg"])
         if not out.is_file() or out.stat().st_size < 1024:
             raise RuntimeError("未生成完整副本。\n" + log[-400:])
@@ -335,7 +340,7 @@ def convert(engine, code, source=None, project=None, version="2013", lineweights
         if source is not None and digest(path) != digest(raw):
             raise RuntimeError("处理期间原图有变化，请保存完成后重试。")
         dest = publish(out, path)
-        return dict(file=str(dest), counts=after, **report, input_version=header, lineweights=weights,
+        return dict(file=str(dest), font_notes=list(font_warnings(log)), counts=after, **report, input_version=header, lineweights=weights,
                     output_version=expected, format=version, sw_dirty=changed,
                     active_tab=record(verify, r"DCTAB (.+)"), units=units)
 
@@ -344,18 +349,100 @@ def mode_title(mode):
     return NAME + (" · 保留原线宽" if mode == "preserve" else " · 自动增强")
 
 
-def choose_files(mode="auto"):
-    import tkinter as tk
-    from tkinter.filedialog import askopenfilenames
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        return askopenfilenames(parent=root, title=mode_title(mode) + " · 选择原始 DWG（可多选）", filetypes=[("DWG", "*.dwg")])
-    finally:
-        root.destroy()
+
+def quick_convert(engine, source, version, progress):
+    path = Path(source).resolve(strict=True)
+    kind = path.suffix.lower()
+    if not path.is_file() or kind not in (".exb", ".dxf", ".dwg"):
+        raise ValueError("请选择 EXB、DXF 或 DWG 文件。")
+    expected = FORMATS[version]
+    with tempfile.TemporaryDirectory(prefix="dwgq_") as tmp:
+        work = Path(tmp)
+        original = work / ("source" + kind)
+        shutil.copyfile(path, original)
+        raw = original
+        export = None
+        if kind == ".exb":
+            import exb_reader
+            progress("检查 EXB 图层、字体和记录")
+            raw = work / "drawing.dxf"
+            try:
+                export = exb_reader.export(original, raw, progress)
+            except (ValueError, RuntimeError, OSError):
+                raise
+            except Exception as exc:
+                raise RuntimeError("无法完整读取这份 EXB。请用能打开原图的 CAXA 另存为 DWG。"
+                                   f"（{type(exc).__name__}）") from exc
+        elif kind == ".dwg":
+            with raw.open("rb") as stream:
+                if not re.fullmatch(rb"AC10\d\d", stream.read(6)):
+                    raise ValueError("输入文件缺少有效 DWG 文件头。")
+        progress("正在另存为 DWG " + version)
+        finish = [r'(princ "\nCXFINISH\n")', "_.QUIT", "_Y"]
+        before = ["_.ZOOM", "_E"] if export else REPORT
+        log = core(engine, raw, "save", before + ["_.SAVEAS", version, "result.dwg"] + finish)
+        out = work / "result.dwg"
+        if not out.is_file() or out.stat().st_size < 1024:
+            raise RuntimeError("未生成完整 DWG，请确认本机 AutoCAD 支持原图版本。")
+        with out.open("rb") as stream:
+            if stream.read(6) != expected.encode():
+                raise RuntimeError("输出 DWG 版本校验未通过。")
+        progress("正在重新打开新图，检查转换结果")
+        check = work / "check.dwg"
+        shutil.copyfile(out, check)
+        steps = ["_.DXFOUT", "readback.dxf", "16"] if export else REPORT + FONT_SCAN
+        verified = core(engine, check, "reopen", steps + finish)
+        warnings = []
+        if export:
+            stats = export["counts"]
+            progress(f"正在逐项核对 {sum(stats.values()):,} 个图元")
+            exb_reader.compare(raw, work / "readback.dxf", stats)
+            warnings.append("这份图已转成黑白实线。请核对比例和公差，修改轮廓后尺寸不会自动更新。")
+            if export["info"].get("mixed"):
+                warnings.append("有中西文混排的特殊符号，请核对字形。")
+            if export["review"]:
+                positions = "、".join(f"({x}, {y})" for x,y in export["review"][:6])
+                warnings.append(f"请检查坐标 {positions} 附近的公差。原图在数值前写的是字母 d，无法确认符号，已原样保留。")
+        else:
+            stats = counts(verified)
+            if counts(log) != stats or any(record(log, k) != record(verified, k)
+                                          for k in (r"DCTAB (.+)", r"DCUNITS (\d+)")):
+                raise RuntimeError("新图中的图形数量、布局或单位发生了变化。为避免出错，没有保存副本。")
+            warnings.extend(font_warnings(verified))
+            if any(stats[k] for k in ("IMAGE","PDFUNDERLAY","DGNUNDERLAY","DWFUNDERLAY","ACAD_PROXY_ENTITY")):
+                warnings.append("含底图或代理对象，请检查外部文件与显示。")
+        if digest(path) != digest(original):
+            raise RuntimeError("转换期间原图有变化，请保存完成后重试。")
+        dest = publish(out, path)
+        return dict(file=str(dest), counts=stats, format=version, output_version=expected,
+                    quick=kind[1:].upper(), exb=export, warnings=warnings)
+
+
+FONT_SCAN = [
+    '(setq dcfs (tblnext "STYLE" T))',
+    r'(while dcfs (foreach k (list 3 4) (if (and (setq ff (cdr (assoc k dcfs))) (wcmatch (strcase ff) "*.SHX,*.TTF,*.TTC") (not (findfile ff))) (princ (strcat "\nDCFONT " ff "\n")))) (setq dcfs (tblnext "STYLE")))',
+]
+
+
+def font_warnings(log):
+    names = sorted({Path(f).name for f in re.findall(r"^DCFONT (.+)$", log, re.M)
+                    if not (Path(os.environ.get("WINDIR", r"C:\Windows"))/"Fonts"/Path(f).name).is_file()})
+    if names:
+        yield "本机未找到字体 " + "、".join(names[:8]) + "。保留原引用，请核对文字及公差符号。"
+
+
+def process_file(args, src, engine, code, progress):
+    mode = getattr(args, "mode", "auto")
+    if src and (mode == "quick" or (mode == "auto" and Path(src).suffix.lower() in {".exb",".dxf"})):
+        return quick_convert(engine, src, args.format, progress)
+    progress("正在处理标注和线宽，随后检查新图")
+    item = convert(engine, code, src, args.sw_project, args.format, args.lineweights)
+    item["warnings"] = list(warnings_for(item))
+    return item
 
 
 def warnings_for(item):
+    yield from item.get("font_notes", [])
     stats = item["counts"]
     frames = item["frame_checks"]
     for kind, message in (("offset", "公差引线接点或走向无法确认"),
@@ -366,24 +453,24 @@ def warnings_for(item):
         handles = frames[kind]
         if handles:
             sample = "、".join(handles[:5]) + (" 等" if len(handles) > 5 else "")
-            yield f"未自动接线 · {len(handles)} 处{message}。请核对原图引线（句柄 {sample}）。"
+            yield f"未自动接线，共 {len(handles)} 处{message}。请核对原图引线（句柄 {sample}）。"
     if stats["TOLERANCE"] > len(item["frame_repairs"]) and not any(frames.values()):
         yield "图中还有形位公差框，请核对引线是否接到正确的框边。"
     labels = {"layer": "图层受保护或对象不可见", "annotative": "注释性标注",
-              "block": "特殊缩放或带属性的块", "refused": "引擎未分解"}
+              "block": "特殊缩放或带属性的块", "refused": "未能拆开的标注"}
     for reason, count in item["skip_reasons"].items():
         if reason == "frame":
             continue
         yield f"{labels.get(reason, reason)}，保留 {count} 项。"
     if not item["converted"] and not item["skipped"]:
-        yield "没有找到可分解的顶层标注，已按指定版本另存。"
+        yield "没有找到可单独处理的标注，已按你选择的版本另存。"
     if item["nested_annotations"]:
         yield "块定义内仍有标注，请核对块内箭头和文字。"
     if item["xrefs"] or any(stats[k] for k in ("IMAGE", "PDFUNDERLAY", "DGNUNDERLAY", "DWFUNDERLAY")):
         yield "发现外部参照或底图，请连同依赖文件一起交付并检查相对路径。"
-    if item["missing_shx"]:
+    if item["missing_shx"] and not item.get("font_notes"):
         yield f"后台找不到 {item['missing_shx']} 处 SHX 字体引用，请核对文字和符号。"
-    elif item["shx_references"]:
+    elif item["shx_references"] and not item.get("font_notes"):
         yield "文字样式引用 SHX，请确认接收方有相应字体。"
     if stats["ACAD_PROXY_ENTITY"] or stats["OLE2FRAME"] or stats["ACAD_TABLE"]:
         yield "有代理对象、嵌入对象或表格，请在目标软件中检查显示。"
@@ -398,15 +485,25 @@ def warnings_for(item):
 
 
 def summary(item):
+    if item.get("quick"):
+        lines = [f"已保存 {Path(item['file']).name}（DWG {item['format']}）"]
+        if item["exb"]:
+            info = item["exb"]["info"]
+            lines.append(f"已重新打开新图，核对了 {sum(item['counts'].values()):,} 个图形和文字对象。")
+            if info.get("percent_pairs"):
+                lines.append(f"已将 {info['percent_pairs']} 处连续的百分号分开保存，避免 CAXA 误读。请核对这些标记。")
+        else:
+            lines.append("已重新打开新图，核对了主要图形的数量、布局和单位。原有标注没有拆开。")
+        return "\n".join(lines + item["warnings"])
     lw = item["lineweights"]
-    style = (f"SW 线宽已核验 · {OUTLINE_WEIGHT / 100:.2f} mm 共 {lw['thick']} 项，0.18 mm 共 {lw['thin']} 项。"
+    style = (f"已核对 SolidWorks 图纸的线宽，{OUTLINE_WEIGHT / 100:.2f} mm 共 {lw['thick']} 项，0.18 mm 共 {lw['thin']} 项。"
              if lw["mode"] == "sw" else "保留原线宽，已开启线宽显示。")
-    lines = [item["file"], f"DWG {item['format']} · 转换 {item['converted']} 项，"
-             f"跳过 {item['skipped']} 项。", style]
+    lines = [f"已保存 {Path(item['file']).name}（DWG {item['format']}）",
+             f"已处理 {item['converted']} 项标注，另有 {item['skipped']} 项保留原样。", style]
     repaired = item["frame_repairs"]
     pending = sum(len(v) for v in item["frame_checks"].values())
     if repaired or pending:
-        lines.append(f"公差引线 · 已修复并重开核验 {len(repaired)} 处，待核对 {pending} 处。")
+        lines.append(f"公差引线已接回并重开核验 {len(repaired)} 处，待核对 {pending} 处。")
     if repaired:
         handles = "、".join(list(repaired)[:5]) + (" 等" if len(repaired) > 5 else "")
         lines.append(f"已接回的原图引线（句柄 {handles}），交付前请复核箭头所指要素与框边。")
@@ -422,8 +519,7 @@ def run_batch(args, sources, engine, code, result, progress=None):
         if progress:
             progress(index, len(unique), Path(current).name)
         try:
-            item = convert(engine, code, src, args.sw_project, args.format, args.lineweights)
-            item["warnings"] = list(warnings_for(item))
+            item = process_file(args, src, engine, code, lambda text: None)
             result["outputs"].append(item)
         except Exception as exc:
             result["error"] = current + "\n" + str(exc)
@@ -441,74 +537,24 @@ def result_text(result):
     return "\n\n".join(parts)
 
 
-def desktop_batch(args, sources, engine, code, result):
-    import tkinter as tk
-    from tkinter import ttk
-    from tkinter.scrolledtext import ScrolledText
-    from concurrent.futures import ThreadPoolExecutor
-    from queue import SimpleQueue
-
-    window = tk.Tk()
-    window.title(mode_title(args.lineweights))
-    frame = ttk.Frame(window, padding=20)
-    frame.pack(fill="both", expand=True)
-    heading = ttk.Label(frame, text="正在准备副本…", font=("Microsoft YaHei UI", 13, "bold"))
-    heading.pack(anchor="w")
-    detail = ttk.Label(frame, text=f"DWG {args.format}  ·  原件保留，结果写入原图目录", wraplength=540)
-    detail.pack(anchor="w", pady=(8, 14))
-    bar = ttk.Progressbar(frame, mode="indeterminate", length=540)
-    bar.pack(fill="x")
-    bar.start()
-    updates = SimpleQueue()
-    window.protocol("WM_DELETE_WINDOW", window.iconify)
-
-    def poll():
-        while not updates.empty():
-            index, total, name = updates.get()
-            heading.configure(text=f"转换并重开校验   {index} / {total}")
-            detail.configure(text=name)
-        if not job.done():
-            window.after(150, poll)
-            return
-        try:
-            job.result()
-        except Exception as exc:
-            result["error"] = str(exc)
-        bar.stop()
-        bar.destroy()
-        state = "转换已停止" if result["error"] else "转换完成"
-        heading.configure(text=state)
-        window.title(state + " · " + mode_title(args.lineweights))
-        detail.configure(text=f"DWG {args.format}  ·  {len(result['outputs'])} 份副本通过重开校验")
-        panel = ScrolledText(frame, wrap="char", width=68, height=13, padx=10, pady=10,
-                             font=("Microsoft YaHei UI", 10), relief="flat")
-        panel.insert("1.0", result_text(result))
-        panel.configure(state="disabled")
-        panel.pack(fill="both", expand=True)
-        ttk.Button(frame, text="关闭", command=window.destroy).pack(anchor="e", pady=(14, 0))
-        window.protocol("WM_DELETE_WINDOW", window.destroy)
-        window.deiconify()
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        job = pool.submit(run_batch, args, sources, engine, code, result,
-                          lambda *update: updates.put(update))
-        window.after(100, poll)
-        window.mainloop()
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=NAME)
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("--check", action="store_true", help="检查引擎路径与 LSP，不启动 CAD")
     parser.add_argument("--json", action="store_true", help="输出 JSON，不弹窗")
+    parser.add_argument("--mode", choices=("auto","compat","quick"), default="auto")
     parser.add_argument("--format", choices=FORMATS, default="2013", help="输出 DWG 版本，默认 2013")
     parser.add_argument("--lineweights", choices=("auto", "preserve"), default="auto",
                         help="自动增强匹配的 SW 图纸线宽，或 preserve 保留原线宽")
     parser.add_argument("--sw-project", type=Path, help="从可信项目的 solidworks Skill 导出当前单页工程图")
-    parser.add_argument("files", nargs="*", help="原始 DWG，可多选。文件优先于 SW。")
+    parser.add_argument("files", nargs="*", help="原始 DWG、EXB 或 DXF，可多选。文件优先于 SW。")
     args = parser.parse_args(argv)
     result = dict(name=NAME, version=VERSION, suffix=SUFFIX, outputs=[], error=None)
     try:
+        if not (args.check or args.json or args.sw_project) and (not args.files or sys.stdout is None):
+            from desktop import launch
+            launch(sys.modules[__name__], args)
+            return 0
         engine, code = find_engine(), lisp()
         result["engine"] = str(engine)
         if not args.check:
@@ -516,15 +562,8 @@ def main(argv=None):
             if not sources:
                 if args.sw_project:
                     sources = [None]
-                elif args.json:
-                    raise ValueError("请指定 DWG 路径。")
                 else:
-                    sources = choose_files(args.lineweights)
-                    if not sources:
-                        return 0
-            if sys.stdout is None and not args.json and sources[0] is not None:
-                desktop_batch(args, sources, engine, code, result)
-                return int(bool(result["error"]))
+                    raise ValueError("请指定 DWG、DXF 或 EXB 路径。")
             run_batch(args, sources, engine, code, result)
     except Exception as exc:
         result["error"] = str(exc)

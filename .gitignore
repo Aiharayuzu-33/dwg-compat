@@ -27,3 +27,10 @@ dist/
 *.pdb
 *.ini
 *.DWG
+
+
+*.exb
+*.EXB
+*.DXF
+*.DWT
+*.SLDDRW

@@ -13,6 +13,9 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 import dwg_compat as dc
 
+if os.environ.get("DWG_EXB_READER"):
+    sys.path.insert(0, os.environ["DWG_EXB_READER"])
+
 
 def build_exe(stage, name, mode):
     entry = stage / (mode + ".py")
@@ -23,6 +26,7 @@ def build_exe(stage, name, mode):
     subprocess.run([
         sys.executable, "-I", "-m", "PyInstaller", "--onedir", "--windowed",
         "--log-level", "WARN", "--noupx", "--name", name, "--paths", str(ROOT),
+        "--paths", str(distribution("ezexb").locate_file("")), "--hidden-import", "ezexb._core",
         "--add-data", str(ROOT / "dwg_compat.lsp") + os.pathsep + ".",
         "--exclude-module", "_hashlib", "--exclude-module", "ssl",
         "--exclude-module", "_ssl", str(entry)
@@ -47,8 +51,10 @@ def build():
     if sys.platform != "win32" or sys.maxsize < 2**32:
         raise SystemExit("Build on Windows x64 using 64-bit Python.")
     dc.lisp()
-    target = ROOT / "dist"
-    target.mkdir(exist_ok=True)
+    if distribution("ezexb").version != "0.3.5":
+        raise SystemExit("Install ezexb==0.3.5 before building.")
+    target = ROOT / "dist" / dc.VERSION
+    target.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp)
         auto = build_exe(stage, dc.NAME, "auto")
@@ -60,6 +66,9 @@ def build():
             shutil.copy2(ROOT / name, auto)
         licenses = auto / "licenses"
         licenses.mkdir()
+        reader = distribution("ezexb")
+        notice = next(x for x in reader.files if x.name == "LICENSE" and "licenses" in x.parts)
+        shutil.copy2(reader.locate_file(notice), licenses / "ezexb.txt")
         base = Path(sys.base_prefix)
         shutil.copy2(base / "LICENSE.txt", licenses / "Python.txt")
         shutil.copy2(base / "tcl/tk8.6/license.terms", licenses / "Tcl-Tk.txt")
