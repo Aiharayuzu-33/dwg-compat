@@ -66,6 +66,22 @@ MODES = {
 WEIGHTS = {"auto": "自动区分粗细线", "preserve": "保留原线宽"}
 
 
+def result_status(item):
+    reason = item.get("lineweight_status")
+    if reason == "matched":
+        text = f"已加粗 {item['lineweights']['thick']} 条轮廓线"
+        return text + ("，请看提示" if item["warnings"] else "")
+    if reason == "unrecognized":
+        return "未识别到 SW 标记，未加粗"
+    if reason == "noedges":
+        return "未找到匹配的轮廓线，未加粗"
+    if reason == "protected":
+        return "轮廓受保护或已有宽度，未加粗"
+    if item["warnings"]:
+        return "已保存，请查看下方提示"
+    return "已按选择保留原线宽" if reason == "manual" else "已通过校验"
+
+
 def dark_mode():
     try:
         import winreg
@@ -559,7 +575,7 @@ def launch(dc, args):
                 results[i]=data
                 warn=bool(data["warnings"])
                 tree.item(i,tags=("warn" if warn else "ok",))
-                tree.set(i,"status","已保存，请查看下方提示" if warn else "已通过校验")
+                tree.set(i,"status",result_status(data))
                 details[i]=dc.summary(data)
             if i in tree.selection():
                 show()

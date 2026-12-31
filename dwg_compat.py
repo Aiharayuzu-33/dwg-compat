@@ -13,14 +13,14 @@ import sys
 import tempfile
 
 NAME = "DWG 通用兼容转换工具"
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 OUTLINE_WEIGHT = 35  # DWG lineweight in hundredths of a millimetre
 SUFFIX = "_兼容"
 FORMATS = {"2013": "AC1027", "2010": "AC1024", "2007": "AC1021"}
 HERE = Path(__file__).resolve().parent
 if not getattr(sys, "frozen", False):
     sys.path.insert(0, str(HERE))
-LSP_SHA = "d473bc7878e86d7e06bb7a29b0780e85dafb566fcae99b144186a40db1de9294"
+LSP_SHA = "61175130b8ceec236baf3d95db23d118fde0f8498b669afa33f3cdb48fd23160"
 ENGINE = "accoreconsole.exe"
 
 
@@ -293,6 +293,33 @@ def weight_checks(log):
     return checks, dict(mode=mode, thick=weights[str(OUTLINE_WEIGHT)], thin=weights["18"])
 
 
+def weight_status(log, weights, requested):
+    reason, count = record(log, r"DCAUTO (manual|unrecognized|noedges|protected|matched) (\d+)")
+    count = int(count)
+    matched = reason == "matched"
+    if ((reason == "manual") != (requested == "preserve")
+            or matched != (weights["mode"] == "sw")
+            or matched != (weights["thick"] > 0)
+            or count < weights["thick"]
+            or (count > 0) != (reason in {"matched", "protected"})):
+        raise RuntimeError("自动识别结果与写入的线宽不一致，未生成副本。")
+    return reason, count - weights["thick"]
+
+
+def weight_notice(item):
+    reason = item.get("lineweight_status")
+    if reason == "unrecognized":
+        return "没有识别到 SolidWorks 标记，已保留原线宽。请检查轮廓线和尺寸线的粗细。"
+    if reason == "noedges":
+        return ("已识别 SolidWorks 标记，但在同一模型或布局中没有找到符合条件的 0.25 mm 轮廓线。"
+                "已保留原线宽，请检查图层、颜色和线型。")
+    if reason == "protected":
+        return "候选轮廓线受保护或多段线已有几何宽度，未自动加粗，已保留原线宽。"
+    if item.get("weight_exclusions"):
+        return f"有 {item['weight_exclusions']} 条候选线受保护或已有几何宽度，已保留这些线的原线宽。"
+    return None
+
+
 def verify_weights(log, weights):
     verified, display = map(int, record(log, r"DCLWOK (\d+) ([01])"))
     if display != 1 or verified != weights["thick"] + weights["thin"]:
@@ -331,6 +358,7 @@ def convert(engine, code, source=None, project=None, version="2013", lineweights
             if f.read(6) != expected.encode("ascii"):
                 raise RuntimeError("输出 DWG 版本校验未通过。")
         checks, weights = weight_checks(log)
+        reason, excluded = weight_status(log, weights, lineweights)
         repairs = report["frame_repairs"]
         verify = core(engine, out, "verify", REPORT + checks + frame_checks(code, repairs))
         verify_frames(verify, repairs)
@@ -341,6 +369,7 @@ def convert(engine, code, source=None, project=None, version="2013", lineweights
             raise RuntimeError("处理期间原图有变化，请保存完成后重试。")
         dest = publish(out, path)
         return dict(file=str(dest), font_notes=list(font_warnings(log)), counts=after, **report, input_version=header, lineweights=weights,
+                    lineweight_status=reason, weight_exclusions=excluded,
                     output_version=expected, format=version, sw_dirty=changed,
                     active_tab=record(verify, r"DCTAB (.+)"), units=units)
 
@@ -442,6 +471,9 @@ def process_file(args, src, engine, code, progress):
 
 
 def warnings_for(item):
+    notice = weight_notice(item)
+    if notice:
+        yield notice
     yield from item.get("font_notes", [])
     stats = item["counts"]
     frames = item["frame_checks"]
@@ -496,10 +528,16 @@ def summary(item):
             lines.append("已重新打开新图，核对了主要图形的数量、布局和单位。原有标注没有拆开。")
         return "\n".join(lines + item["warnings"])
     lw = item["lineweights"]
-    style = (f"已核对 SolidWorks 图纸的线宽，{OUTLINE_WEIGHT / 100:.2f} mm 共 {lw['thick']} 项，0.18 mm 共 {lw['thin']} 项。"
-             if lw["mode"] == "sw" else "保留原线宽，已开启线宽显示。")
+    notice = weight_notice(item)
     lines = [f"已保存 {Path(item['file']).name}（DWG {item['format']}）",
-             f"已处理 {item['converted']} 项标注，另有 {item['skipped']} 项保留原样。", style]
+             f"已处理 {item['converted']} 项标注，另有 {item['skipped']} 项保留原样。"]
+    if lw["mode"] == "sw":
+        lines.append(f"已加粗 {lw['thick']} 条轮廓线至 {OUTLINE_WEIGHT / 100:.2f} mm。"
+                     f"重开后另核对了 {lw['thin']} 个线宽为 0.18 mm 的对象。")
+    elif not notice:
+        lines.append("已按选择保留原线宽，已开启线宽显示。")
+    if notice:
+        lines.append(notice)
     repaired = item["frame_repairs"]
     pending = sum(len(v) for v in item["frame_checks"].values())
     if repaired or pending:
@@ -507,7 +545,8 @@ def summary(item):
     if repaired:
         handles = "、".join(list(repaired)[:5]) + (" 等" if len(repaired) > 5 else "")
         lines.append(f"已接回的原图引线（句柄 {handles}），交付前请复核箭头所指要素与框边。")
-    return "\n".join([*lines, *item["warnings"]])
+    lines.extend(w for w in item["warnings"] if w != notice)
+    return "\n".join(lines)
 
 
 def run_batch(args, sources, engine, code, result, progress=None):

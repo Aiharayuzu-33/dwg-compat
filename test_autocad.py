@@ -133,8 +133,72 @@ class AutoCADTests(unittest.TestCase):
         self.assertEqual(result["converted"], 0)
         self.assertEqual(result["lineweights"]["mode"], "preserve")
 
+    EDGE = """(entmake '((0 . "LINE") (8 . "0") (6 . "Continuous") (62 . 7) (370 . 25) (10 0 0 0) (11 100 0 0)))"""
+    MARK = [
+        """(command-s "_.CIRCLE" "_non" '(0 0) 10)""",
+        """(command-s "_.-BLOCK" "sw_note_inner" "_non" '(0 0) (entlast) "")""",
+        """(command-s "_.-INSERT" "sw_note_inner" "_non" '(5 5) 1 1 0)""",
+    ]
+
+    def check_auto(self, src, status, thick=0):
+        result = dc.convert(self.engine, dc.lisp(), src)
+        self.assertEqual(result["lineweight_status"], status)
+        self.assertEqual(result["lineweights"]["thick"], thick)
+        if not thick:
+            self.assertEqual(result["lineweights"]["thin"], 0)
+            self.assertIn("保留原线宽", dc.weight_notice(result))
+            self.assertIn(dc.weight_notice(result), list(dc.warnings_for(result)))
+        return result
+
+    def test_nested_markers_and_separate_layouts(self):
+        cmds = list(self.MARK)
+        for name in ("Title", "Frame", "Sheet"):
+            cmds += [
+                f"""(command-s "_.-BLOCK" "{name}" "_non" '(0 0) (entlast) "")""",
+                f"""(command-s "_.-INSERT" "{name}" "_non" '(5 5) 1 1 0)""",
+            ]
+        cmds += [
+            """(command-s "_.-INSERT" "Sheet" "_non" '(50 50) 1 1 0)""",
+            self.EDGE, self.EDGE.replace('(6 . "Continuous")', ''), DIM,
+            '(foreach p (dictsearch (namedobjdict) "ACAD_LAYOUT") '
+            '(if (and (= 3 (car p)) (/= (cdr p) "Model")) (progn (setvar "CTAB" (cdr p)) '
+            '(command-s "_.PSPACE") ' + self.EDGE + ')))',
+            '(setvar "TILEMODE" 1)',
+        ]
+        src = self.drawing(cmds)
+        result = self.check_auto(src, "matched", 2)
+        self.assertGreater(result["lineweights"]["thin"], 0)
+        log = dc.core(self.engine, Path(result["file"]), "scope", [
+            r"""(setq s (ssget "_X" '((0 . "LINE") (370 . 25))))""",
+            r"""(princ (strcat "\nUNTOUCHED " (itoa (if s (sslength s) 0)) "\n"))""",
+        ])
+        self.assertEqual(dc.record(log, r"UNTOUCHED (\d+)"), "2")
+        keep = dc.convert(self.engine, dc.lisp(), src, lineweights="preserve")
+        self.assertEqual(keep["lineweight_status"], "manual")
+        self.assertIsNone(dc.weight_notice(keep))
+
+    def test_unused_marker(self):
+        self.check_auto(self.drawing(self.MARK[:-1] + [self.EDGE, DIM]), "unrecognized")
+
+    def test_hidden_marker(self):
+        src = self.drawing(self.MARK[:-1] + [
+            '(command-s "_.-LAYER" "_make" "hidden" "")', self.MARK[-1],
+            '(command-s "_.-LAYER" "_set" "0" "_off" "hidden" "")', self.EDGE, DIM])
+        self.check_auto(src, "unrecognized")
+
+    def test_no_matching_edges(self):
+        src = self.drawing(self.MARK + [
+            self.EDGE.replace('(370 . 25)', '(370 . 50)'),
+            self.EDGE.replace('(62 . 7)', '(62 . 2)'), DIM])
+        self.check_auto(src, "noedges")
+
+    def test_locked_outline(self):
+        src = self.drawing(self.MARK + [self.EDGE, DIM,
+            '(command-s "_.-LAYER" "_make" "current" "_lock" "0" "")'])
+        self.check_auto(src, "protected")
+
     def test_lineweights(self):
-        edge = """(entmake '((0 . "LINE") (8 . "0") (6 . "Continuous") (62 . 7) (370 . 25) (10 0 0 0) (11 100 0 0)))"""
+        edge = self.EDGE
         src = self.drawing([
             '(setvar "LWDISPLAY" 0)',
             """(command-s "_.CIRCLE" "_non" '(0 0) 10)""",

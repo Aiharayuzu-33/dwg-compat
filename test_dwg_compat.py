@@ -17,7 +17,7 @@ def inventory(prefix="CXCOUNT", **values):
 
 BEFORE = inventory("DCBEFORE", DIMENSION=1, TOLERANCE=2) + "DCORIGTAB 布局1\nDCORIGUNITS 4\n"
 AFTER = inventory(LINE=4, TOLERANCE=2) + "DCTAB 布局1\nDCUNITS 4\n"
-ITEMS = "DCITEM done DIMENSION\nDCTOTAL 1 1\nDCDEPS 0 0 0 0\nDCSTYLE preserve\n"
+ITEMS = "DCITEM done DIMENSION\nDCTOTAL 1 1\nDCDEPS 0 0 0 0\nDCSTYLE preserve\nDCAUTO unrecognized 0\n"
 AFTER += "DCLWOK 0 1\n"
 LOG = BEFORE + ITEMS + AFTER
 
@@ -29,6 +29,36 @@ class Tests(unittest.TestCase):
         self.root = Path(folder.name).resolve()
         self.src = self.root / "样件 A.DWG"
         self.src.write_bytes(b"AC1015" + bytes(2050))
+
+    def test_lineweight_feedback(self):
+        import desktop
+        for reason, count, text in (("unrecognized", 0, "SW 标记"),
+                                    ("noedges", 0, "匹配的轮廓线"),
+                                    ("protected", 1, "受保护"),
+                                    ("manual", 0, "按选择"),
+                                    ("matched", 3, "已加粗 2 条")):
+            matched = reason == "matched"
+            weights = dict(mode="sw" if matched else "preserve", thick=2 if matched else 0, thin=1 if matched else 0)
+            request = "preserve" if reason == "manual" else "auto"
+            result, skipped = dc.weight_status(f"DCAUTO {reason} {count}\n", weights, request)
+            item = dict(lineweights=weights, lineweight_status=result, weight_exclusions=skipped,
+                        file="abc.dwg", format="2013", converted=0, skipped=0, frame_repairs=[], frame_checks={})
+            notice = dc.weight_notice(item)
+            item["warnings"] = [notice] if notice else []
+            self.assertIn(text, desktop.result_status(item))
+            self.assertEqual(bool(notice), reason != "manual")
+            if notice:
+                self.assertEqual(dc.summary(item).count(notice), 1)
+                self.assertNotIn("已按选择", dc.summary(item))
+            if matched:
+                self.assertEqual(skipped, 1)
+                self.assertIn("0.35 mm", dc.summary(item))
+        self.assertEqual(desktop.result_status(dict(quick=True, warnings=[])), "已通过校验")
+
+    def test_inconsistent_weight_status(self):
+        for line in ("", "matched 1", "manual 0", "unrecognized 1", "protected 0"):
+            with self.assertRaises(RuntimeError):
+                dc.weight_status(f"DCAUTO {line}\n", dict(mode="preserve", thick=0), "auto")
 
     def test_driver(self):
         forms = dc.lisp()
